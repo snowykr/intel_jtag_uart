@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import MagicMock, call, patch
 
 
-MODULE_PATH = Path(__file__).resolve().parents[1] / 'src' / 'intel_jtag_uart' / 'intel_jtag_uart.py'
+MODULE_PATH = Path(__file__).resolve().parents[1] / 'src' / 'intel_jtag_uart' / '_native.py'
 PLATFORMS = {
     'Linux': ('libjtag_client.so', 'libjtag_atlantic.so', 'linux64'),
     'Windows': ('jtag_client.dll', 'jtag_atlantic.dll', 'bin64'),

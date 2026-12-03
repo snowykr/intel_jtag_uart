@@ -9,7 +9,7 @@ MODULE_PATH = (
     Path(__file__).resolve().parents[1]
     / "src"
     / "intel_jtag_uart"
-    / "intel_jtag_uart.py"
+    / "_native.py"
 )
 
 

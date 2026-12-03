@@ -1,6 +1,5 @@
-"""Python client for Intel JTAG UART"""
+"""Python client for the original Intel JTAG Atlantic UART protocol."""
+from .intel_jtag_uart import intel_jtag_uart
 
-from .intel_jtag_uart import *
-
-__version__ = '0.0.1'
-
+__version__ = "0.1.0.dev0"
+__all__ = ["intel_jtag_uart"]
