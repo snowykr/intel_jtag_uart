@@ -2,3 +2,7 @@
 dist/
 build/
 *.egg-info
+.gjc/
+.venv/
+__pycache__/
+*.pyc
