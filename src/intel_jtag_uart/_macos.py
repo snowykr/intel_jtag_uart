@@ -222,11 +222,11 @@ class _Connection:
 
     def shutdown(self):
         with self.condition:
-            if self.closed:
-                return
             self.closed = True
             self.stopping = True
             self.condition.notify_all()
+        # Closed rejects I/O, but a previous join may have timed out. Always
+        # rejoin before reporting completion.
         # Worker cancellation affects only this lease. Its finally block releases
         # the node, closing the cable only after the last worker is finished.
         self.worker.join(_STOP_TIMEOUT)
@@ -264,6 +264,8 @@ class intel_jtag_uart:
     last_error = 0
     _last_exception = None
     _error_lock = threading.Lock()
+    # A public handle is invalidated before its worker has necessarily exited.
+    _pending_close = None
 
     @classmethod
     def _record_error(cls, error):
@@ -386,12 +388,17 @@ class intel_jtag_uart:
             return self.handle
 
     def close(self):
-        """Invalidate first, then stop the worker and release USB; idempotent."""
+        """Invalidate first; retain timed-out cleanup for subsequent close calls."""
         with self._handle_lock:
-            handle = self.handle
-            self.handle = None
+            if self.handle is not None:
+                self._pending_close = self.handle
+                self.handle = None
+            handle = self._pending_close
         if handle is not None:
             handle.shutdown()
+            with self._handle_lock:
+                if self._pending_close is handle:
+                    self._pending_close = None
 
     def get_error_nr(self):
         """Process-local last mapped failure; available even after close."""

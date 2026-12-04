@@ -479,6 +479,164 @@ class MacosTests(unittest.TestCase):
         self.assertFalse(handle.worker.is_alive())
         self.assertEqual(self.transports[0].close_calls, 1)
 
+    def test_raw_shutdown_timeout_can_rejoin_the_same_worker(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked(data, capacity):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("test shutdown gate timed out")
+            return len(data), b""
+
+        self.exchange = blocked
+        # Raw open remains a factory, including on facades constructed via __new__.
+        uart = self.uart_class.__new__(self.uart_class)
+        uart.handle = None
+        uart._handle_lock = threading.Lock()
+        handle = uart.open(None, -1, -1, None)
+        self.assertIsNotNone(handle)
+        self.addCleanup(handle.shutdown)
+        self.addCleanup(release.set)
+        self.assertIsNone(uart.handle)
+        uart.close()
+        self.assertTrue(entered.wait(1))
+        with patch.object(self.module, "_STOP_TIMEOUT", 0.02):
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "worker did not stop"):
+                    handle.shutdown()
+                self.assertTrue(handle.worker.is_alive())
+                self.assertFalse(handle.transport.closed)
+                self.assertIn(handle, handle.session.connections)
+        release.set()
+        handle.shutdown()
+        handle.shutdown()
+        self.assertFalse(handle.worker.is_alive())
+        self.assertEqual(handle.session.connections, set())
+        self.assertEqual(handle.session.nodes, set())
+        self.assertEqual(handle.session.pending, 0)
+        self.assertEqual(self.module._SESSIONS, {})
+        self.assertEqual(handle.transport.close_calls, 1)
+
+    def test_close_timeout_retains_cleanup_without_exposing_live_handle(self):
+        node1, node2 = self.two_nodes()
+        first = self.connect(instance_nr=node1.instance_nr)
+        second = self.connect(instance_nr=node2.instance_nr)
+        self.assertEqual(first.wait_open(), 0)
+        self.assertEqual(second.wait_open(), 0)
+        handle = first.handle
+        session = handle.session
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def blocked(data, capacity):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("test shutdown gate timed out")
+            return len(data), b""
+
+        with patch.object(handle.link, "exchange", side_effect=blocked):
+            self.assertTrue(entered.wait(1))
+            with patch.object(self.module, "_STOP_TIMEOUT", 0.02):
+                with self.assertRaisesRegex(RuntimeError, "worker did not stop"):
+                    first.close()
+                self.assertIsNone(first.handle)
+                self.assertIs(first._pending_close, handle)
+                for operation in (first.read, first.flush, first.bytes_available,
+                                  first.get_info, first.cable_warning, first.is_setup_done,
+                                  first.wait_open, first.scan_thread,
+                                  lambda: first.write(b"x", False)):
+                    with self.assertRaisesRegex(RuntimeError, "connection is closed"):
+                        operation()
+                with self.assertRaisesRegex(RuntimeError, "worker did not stop"):
+                    first.close()
+                self.assertTrue(handle.worker.is_alive())
+                self.assertEqual(session.connections, {handle, second.handle})
+                self.assertEqual(len(session.nodes), 2)
+                self.assertEqual(session.pending, 0)
+                self.assertFalse(handle.transport.closed)
+                self.assertEqual(handle.transport.close_calls, 0)
+            release.set()
+            first.close()
+        self.assertFalse(handle.worker.is_alive())
+        self.assertIsNone(first._pending_close)
+        first.close()
+        self.assertEqual(session.connections, {second.handle})
+        self.assertEqual(session.nodes, {(node2.device_nr, node2.address)})
+        self.assertEqual(second.write(b"sibling still live"), 18)
+        second.close()
+        self.assertEqual(session.connections, set())
+        self.assertEqual(session.nodes, set())
+        self.assertEqual(session.pending, 0)
+        self.assertEqual(self.module._SESSIONS, {})
+        self.assertEqual(handle.transport.close_calls, 1)
+
+    def test_concurrent_close_retries_all_join_before_single_lease_release(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked(data, capacity):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test shutdown gate timed out")
+            return len(data), b""
+
+        self.exchange = blocked
+        uart = self.connect()
+        self.addCleanup(release.set)
+        handle = uart.handle
+        self.assertTrue(entered.wait(1))
+        with patch.object(self.module, "_STOP_TIMEOUT", 0.02):
+            with self.assertRaisesRegex(RuntimeError, "worker did not stop"):
+                uart.close()
+        joined = threading.Barrier(5)
+        original_join = handle.worker.join
+        errors = []
+        completed = []
+
+        def join(timeout):
+            joined.wait(2)
+            original_join(timeout)
+
+        def close():
+            try:
+                uart.close()
+                completed.append(True)
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=close) for _ in range(4)]
+        with patch.object(handle.worker, "join", side_effect=join), \
+                patch.object(handle.session, "release", wraps=handle.session.release) as relinquish:
+            try:
+                for thread in threads:
+                    thread.start()
+                joined.wait(2)
+                self.assertEqual(completed, [])
+                self.assertEqual(errors, [])
+                self.assertTrue(handle.worker.is_alive())
+                self.assertIsNone(uart.handle)
+                self.assertIs(uart._pending_close, handle)
+                self.assertEqual(handle.transport.close_calls, 0)
+                self.assertIn(handle, handle.session.connections)
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(2)
+            relinquish.assert_called_once_with(handle)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(completed), 4)
+        self.assertFalse(handle.worker.is_alive())
+        self.assertIsNone(uart._pending_close)
+        self.assertEqual(handle.session.connections, set())
+        self.assertEqual(handle.session.nodes, set())
+        self.assertEqual(handle.session.pending, 0)
+        self.assertEqual(self.module._SESSIONS, {})
+        self.assertEqual(handle.transport.close_calls, 1)
+        uart.close()
+
     def test_raw_open_is_handle_factory_but_duplicate_node_is_busy(self):
         uart = self.connect()
         original = uart.handle

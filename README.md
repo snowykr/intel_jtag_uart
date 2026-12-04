@@ -113,6 +113,12 @@ A timeout or disconnect does not prove that previously queued bytes were never
 accepted; do not blindly retry an entire command after such an error. After
 close, connection operations raise `RuntimeError` before native access.
 
+On macOS, a worker-stop timeout leaves the public handle closed but retains
+its pending cleanup. Calling `close()` again waits for that same worker;
+it cannot silently report completion while the worker remains alive. Only the
+worker releases its node lease, so a retry does not force-close a sibling's
+USB connection. This does not restore cancelled or undelivered data.
+
 ### Compatibility boundaries
 
 - Supported transport: FTDI USB-Blaster I, VID `09fb`, PIDs `6001/6002/6003`.
