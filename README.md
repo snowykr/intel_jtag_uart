@@ -182,6 +182,60 @@ Calling the default constructor on this two-UART image correctly fails with
 application on `0x04`; use `--exclude-eot` with that image. Private course RTL,
 Intel binaries, bitstreams and local logs are not distributed in this fork.
 
+### Mac lifecycle stabilization checks
+
+The Mac-specific helper checks repeated opens, exact per-node streams, sibling
+survival after close, and absence of leftover workers or cable sessions:
+
+```sh
+# Already-loaded single-UART teacher echo: no forced consumer stall.
+PYTHONPATH=src python3 -B tests/hardware/verify_macos_lifecycle.py --cycles 100 --instances 0
+
+# Already-loaded flow-controlled two-UART fixture:
+PYTHONPATH=src python3 -B tests/hardware/verify_macos_lifecycle.py \
+    --cycles 100 --instances 0 1 --backpressure --cancel-peer
+```
+
+The helper accepts `--cable`, `--device` and actual discovered instance IDs;
+it does not program a board or assume a particular cable serial or USB port.
+Use an outer process timeout to bound a native call that itself stops returning.
+`--cancel-peer` runs last: cancelled traffic is not promised delivery and may
+leave FPGA-side bytes, so reload the known image before further exact-echo
+checks on that node.
+
+On 2026-12-04, the same connected DE0-CV and known images were used for these
+stabilization checks:
+
+- **162 regressions passed.** The new event-gated shutdown-retry test failed
+  against baseline `9d74a8a` and passed with the correction. Separate cases
+  cover concurrent close callers and a surviving sibling; no hanging physical
+  USB call was needed or claimed to reproduce the lifecycle defect.
+- Baseline and corrected backends each passed **100 two-UART cycles**, including
+  concurrent distinct payloads and sibling traffic after closing the other node.
+  Every completed cycle left no scanner threads or pooled cable sessions.
+- Both backends passed a **20,000-byte consumer-stall test**: the initial host
+  write accepted 16,384 bytes, the remainder 3,616; RX filled, consumption paused,
+  then draining resumed with exact ordered data. Maximum observed close times
+  were 12.34 ms and 13.52 ms respectively. These are observed cleanup latencies,
+  not a controlled performance improvement claim or universal bounds.
+- Real cancellation accepted 16,384 host bytes and observed 16,352 still queued
+  immediately before close. Close completed in 12.67 ms; the other node's
+  4,096-byte stream and a subsequent probe remained intact. The snapshot does
+  not identify the exact wire instruction at which cancellation occurred.
+- After restoring the unchanged teacher image, the corrected backend passed
+  **100 single-UART cycles** and a **65,536-byte echo** excluding `0x04` in
+  11.541 seconds. Only volatile SRAM was programmed.
+
+A preliminary forced-stall run on the teacher application failed: its echo
+state machine does not wait for TX readiness. The same stress passed on the
+flow-controlled original-IP fixture for both backends. Consequently
+`--backpressure` is opt-in and requires an application that honors flow control;
+the teacher failure is not treated as evidence of a Mac protocol defect. No
+private teaching source was changed or included.
+
+These changes do not modify the common verifier or implement deferred fork
+issues #1–#3. They also do not expand the adapter/chain support matrix above.
+
 ### Observed results — Apple Silicon Mac, DE0-CV, USB-Blaster I
 
 On 2026-12-03, Python 3.12.13 and Quartus Prime Lite 25.1std.0 Build 1129:
